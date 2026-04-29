@@ -1,0 +1,24 @@
+# 项目创建生命周期 - 从 dag-test-engine 迁移的测试场景
+# 演示 expect_stdout / expect_failure / extract_output 新能力
+
+name: Project Creation Lifecycle
+
+nodes:
+  # 步骤1: 准备测试数据（模拟 dag-test-engine 的 DATA_1 节点）
+  - id: DATA_1
+    bash: "echo '{\"project_name\": \"Alpha 测试项目\"}'"
+    extract_output: true
+
+  # 步骤2: 调用创建项目 API，断言返回包含 code 字段
+  - id: API_1
+    depends_on: [DATA_1]
+    bash: "uv run --project backend python dag-test-engine/cli_agents/api_create_project.py --project_name '$DATA_1.output.project_name'"
+    expect_stdout: "code"
+    extract_output: true
+
+  # 步骤3: 重复创建同名项目，预期失败并返回错误码 50031
+  - id: API_2
+    depends_on: [API_1]
+    bash: "uv run --project backend python dag-test-engine/cli_agents/api_create_project.py --project_name '$DATA_1.output.project_name'"
+    expect_stdout: "50031"
+    expect_failure: true
