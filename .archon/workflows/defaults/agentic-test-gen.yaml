@@ -1,0 +1,287 @@
+# NL → CLI + YAML 生成工作流
+#
+# 用途: 从 YAPI/OpenAPI 契约文档和自然语言测试需求，自动生成：
+#   1. 独立的 Python CLI 测试脚本（自带 argparse --help 文档）
+#   2. Archon DAG workflow YAML（包含 expect_stdout / expect_failure 断言）
+#
+# 使用方法:
+#   archon workflow run agentic-test-gen "创建项目 -> 重名创建被拦截 -> 清理项目"
+#
+# 前置条件:
+#   - 将 YAPI/OpenAPI JSON 文件放在 .archon/api-specs/ 目录
+#   - 或将 Postman 抓包数据放在 .archon/api-specs/ 目录
+
+name: agentic-test-gen
+description: |
+  AI 驱动的 API 测试生成器。从自然语言需求 + API 契约文档，自动产出：
+  - 独立 Python CLI 脚本（每个接口一个，自带 argparse 文档）
+  - Archon DAG test workflow YAML（含断言、预期失败、上下文传递）
+
+provider: claude
+
+nodes:
+  # ── 步骤 0: 收集 API 契约文档 ──
+  - id: collect-api-specs
+    bash: |
+      SPECS_DIR=".archon/api-specs"
+      if [ ! -d "$SPECS_DIR" ]; then
+        echo '{"error": "未找到 .archon/api-specs/ 目录，请先放入 YAPI/OpenAPI 文档"}'
+        exit 1
+      fi
+      # 收集所有 JSON/YAML spec 文件内容
+      specs=""
+      for f in "$SPECS_DIR"/*.{json,yaml,yml,md} 2>/dev/null; do
+        if [ -f "$f" ]; then
+          specs="${specs}\n--- FILE: $(basename "$f") ---\n$(cat "$f")\n"
+        fi
+      done
+      if [ -z "$specs" ]; then
+        echo '{"error": "api-specs 目录为空，请放入接口文档"}'
+        exit 1
+      fi
+      echo "$specs"
+    timeout: 10000
+
+  # ── 步骤 1: AI 生成 CLI 脚本 ──
+  - id: generate-cli-scripts
+    prompt: |
+      你是一个专业的 API 测试脚本生成器。
+
+      ## 输入
+      **API 契约文档:**
+      $collect-api-specs.output
+
+      **用户测试需求:**
+      $ARGUMENTS
+
+      ## 任务
+      分析 API 契约文档，识别用户需求涉及的所有 API 接口，为每个接口生成一个独立的 Python CLI 脚本。
+
+      ## CLI 脚本规范（必须严格遵守）
+
+      每个脚本必须满足以下要求：
+
+      1. **文件命名**: `api_{动作}_{资源}.py`，如 `api_create_project.py`
+      2. **argparse 文档**: description 必须包含 `【YAPI契约 {path}】: {接口描述}`
+      3. **argparse epilog**: 必须包含 `返回格式: {响应结构}`
+      4. **每个参数**: help 必须包含 `[{Type} {必填/选填}] {YAPI 上的字段说明}`
+      5. **--endpoint 参数**: 每个脚本必须有，默认值 `http://127.0.0.1:8101`
+      6. **输出格式**: 必须 `print(json.dumps(output))` 输出 JSON，结构为:
+         ```python
+         output = {
+             "http_status": response.status_code,
+             "response": res_json
+         }
+         ```
+      7. **退出码**: 业务状态码非 0 时 `sys.exit(1)`
+      8. **异常处理**: 网络异常输出 `{"error": str(e), "type": "Network/System Exception"}`
+
+      ## 参考模板
+      ```python
+      import argparse
+      import requests
+      import json
+      import sys
+
+      def main():
+          parser = argparse.ArgumentParser(
+              description="【YAPI契约 /api/xxx】: 接口描述",
+              epilog="返回格式: { code: int, message: str, data: {...} }"
+          )
+          parser.add_argument("--param1", required=True, type=str, help="[String 必填] 参数说明")
+          parser.add_argument("--endpoint", default="http://127.0.0.1:8101", help="API 服务器地址")
+          args = parser.parse_args()
+
+          url = f"{args.endpoint}/api/xxx"
+          payload = {"param1": args.param1}
+
+          try:
+              response = requests.post(url, json=payload, timeout=10)
+              res_json = response.json()
+              output = {"http_status": response.status_code, "response": res_json}
+              print(json.dumps(output))
+              if res_json.get("code") != 0:
+                  sys.exit(1)
+          except Exception as e:
+              error_output = {"error": str(e), "type": "Network/System Exception"}
+              print(json.dumps(error_output))
+              sys.exit(1)
+
+      if __name__ == "__main__":
+          main()
+      ```
+
+      ## 输出要求
+      将每个生成的 CLI 脚本写入 `$ARTIFACTS_DIR/cli_agents/` 目录。
+      生成完毕后，输出一个 JSON 清单:
+      ```json
+      {
+        "scripts": [
+          {
+            "filename": "api_create_project.py",
+            "api_path": "/api/project/create",
+            "method": "POST",
+            "description": "创建项目",
+            "params": ["--project_name"],
+            "response_fields": ["code", "data.project_id", "data.project_name"]
+          }
+        ]
+      }
+      ```
+    depends_on: [collect-api-specs]
+    context: fresh
+    output_format:
+      type: object
+      properties:
+        scripts:
+          type: array
+          items:
+            type: object
+            properties:
+              filename:
+                type: string
+              api_path:
+                type: string
+              method:
+                type: string
+              description:
+                type: string
+              params:
+                type: array
+                items:
+                  type: string
+              response_fields:
+                type: array
+                items:
+                  type: string
+            required: [filename, api_path, method, description]
+      required: [scripts]
+
+  # ── 步骤 2: AI 生成 Archon DAG Test Workflow YAML ──
+  - id: generate-test-workflow
+    prompt: |
+      你是一个 Archon DAG 测试工作流生成器。
+
+      ## 输入
+      **用户测试需求（自然语言）:**
+      $ARGUMENTS
+
+      **可用的 CLI 脚本清单:**
+      $generate-cli-scripts.output
+
+      ## 任务
+      根据用户的自然语言测试需求，生成一个 Archon DAG workflow YAML 文件，编排上面生成的 CLI 脚本。
+
+      ## Archon 测试 Workflow 语法规范
+
+      ```yaml
+      name: workflow-name
+      description: 工作流描述
+
+      nodes:
+        # 数据准备节点 - 生成测试数据
+        - id: DATA_节点名
+          bash: "echo '{\"key\": \"value\"}'"
+          extract_output: true  # JSON stdout 自动解析为结构化 output
+
+        # API 调用节点 - 调用 CLI 脚本
+        - id: API_节点名
+          depends_on: [DATA_节点名]
+          bash: "python $ARTIFACTS_DIR/cli_agents/api_xxx.py --param '$上游节点.output.字段'"
+          expect_stdout: "期望包含的字符串"  # stdout 断言
+          extract_output: true  # 供下游引用
+
+        # 预期失败节点 - 验证错误拦截
+        - id: API_失败节点名
+          depends_on: [API_节点名]
+          bash: "python $ARTIFACTS_DIR/cli_agents/api_xxx.py --param 'xxx'"
+          expect_stdout: "50031"  # 断言错误码
+          expect_failure: true   # 预期此命令 exit 1
+
+        # 清理节点 - Teardown 防污染
+        - id: TEARDOWN_节点名
+          depends_on: [API_失败节点名]
+          bash: "python $ARTIFACTS_DIR/cli_agents/api_delete_xxx.py --id '$API_节点名.output.response.data.id'"
+          trigger_rule: all_done  # 无论上游成败都执行
+      ```
+
+      ## 关键规则
+
+      1. **节点 ID 前缀**: `DATA_` / `API_` / `ASSERT_` / `TEARDOWN_`，后跟业务语义
+      2. **变量引用**: 用 `$nodeId.output.field` 引用上游节点的 JSON 输出
+      3. **expect_failure**: 用于验证"应该报错"的场景（如重名拦截）
+      4. **expect_stdout**: 用于断言 stdout 包含特定字符串
+      5. **extract_output**: 需要被下游引用时设为 true
+      6. **trigger_rule: all_done**: 用于 Teardown 节点，确保无论上游成败都清理数据
+      7. **CLI 调用路径**: 使用 `$ARTIFACTS_DIR/cli_agents/xxx.py`
+
+      ## 输出要求
+      将生成的 YAML 文件写入 `$ARTIFACTS_DIR/test-workflow.yaml`。
+      然后输出生成的 YAML 内容。
+    depends_on: [generate-cli-scripts]
+    context: fresh
+
+  # ── 步骤 3: Dry-run 预验证 ──
+  - id: dry-run-validate
+    bash: |
+      WORKFLOW_FILE="$ARTIFACTS_DIR/test-workflow.yaml"
+      if [ ! -f "$WORKFLOW_FILE" ]; then
+        echo '{"error": "未找到生成的 test-workflow.yaml"}'
+        exit 1
+      fi
+
+      # 检查 CLI 脚本是否都存在
+      CLI_DIR="$ARTIFACTS_DIR/cli_agents"
+      missing=""
+      for script in "$CLI_DIR"/*.py; do
+        if [ ! -f "$script" ]; then
+          missing="${missing} $(basename "$script")"
+        fi
+      done
+
+      # 检查 YAML 中引用的变量占位符格式
+      refs=$(grep -oE '\$[a-zA-Z_][a-zA-Z0-9_-]*\.output' "$WORKFLOW_FILE" | sort -u)
+      node_ids=$(grep -oE 'id: [a-zA-Z_][a-zA-Z0-9_-]*' "$WORKFLOW_FILE" | sed 's/id: //' | sort -u)
+
+      broken=""
+      for ref in $refs; do
+        ref_node=$(echo "$ref" | sed 's/\$//;s/\.output//')
+        if ! echo "$node_ids" | grep -q "^${ref_node}$"; then
+          broken="${broken} ${ref}"
+        fi
+      done
+
+      result="{\"cli_scripts\": $(ls "$CLI_DIR"/*.py 2>/dev/null | wc -l | tr -d ' '), \"broken_refs\": \"${broken}\", \"missing_scripts\": \"${missing}\"}"
+      echo "$result"
+
+      if [ -n "$broken" ]; then
+        echo "❌ 发现未解析的变量引用: $broken"
+        exit 1
+      fi
+      echo "✅ Dry-run 校验通过"
+    depends_on: [generate-test-workflow]
+    timeout: 15000
+    expect_stdout: "Dry-run 校验通过"
+
+  # ── 步骤 4: 生成摘要报告 ──
+  - id: summary
+    prompt: |
+      请生成一份简洁的中文摘要报告，说明本次自动生成的内容。
+
+      **用户原始需求:** $ARGUMENTS
+      **生成的 CLI 脚本:** $generate-cli-scripts.output
+      **Dry-run 校验结果:** $dry-run-validate.output
+
+      报告格式:
+      1. 测试场景描述
+      2. 生成的 CLI 脚本列表（每个脚本的接口路径和用途）
+      3. 工作流节点编排说明（DAG 拓扑顺序）
+      4. 使用说明（如何运行这个生成的测试工作流）
+
+      最后提醒用户:
+      - 在 UI 上审核生成的 DAG 图谱
+      - 确认 endpoint 地址是否正确
+      - 运行命令: `archon workflow run $ARTIFACTS_DIR/test-workflow.yaml`
+    depends_on: [dry-run-validate]
+    context: fresh
+    allowed_tools: []

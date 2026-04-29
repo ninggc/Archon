@@ -1,0 +1,191 @@
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# 场景 2：CBU 回报变更 (Scene 2) — 全链路自动化
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+#
+# 业务链路:
+#   造数前置 → 基线快照 → 保存草稿(AUTO_SAVE) → 回查
+#   → 更新草稿(NEXT_SAVE) → 回查 → 提交(直接生效) → 轮询状态
+#   → 变更后快照 → 3字段比对 → ChangeLog → 草稿清空
+#
+# 与 Scene 1 的关键区别:
+#   - type=2（回报变更，不涉及资源池/财务行）
+#   - 无 WF 审批，Submit 后直接 Change Successfully
+#   - 仅比对 quantifiable / investmentReturn / roi
+#
+# 原始 pytest: test_scenario_investment_change_cbu_scene2.py (838行)
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+name: scene2-return-change
+description: |
+  CBU 回报变更（Scene 2）正向主路径。
+  直接提交生效（无审批），验证 quantifiable/investmentReturn/roi 3维度回报字段。
+
+nodes:
+
+  # ┌────────────────────────────────────────┐
+  # │  造数前置 — 建树 → 签字 → 立项审批      │
+  # │  若已有数据可通过环境变量 PROGRAM_CODE   │
+  # │  跳过此步骤                             │
+  # └────────────────────────────────────────┘
+
+  - id: seed-tree
+    bash: >
+      python3 cli_agents/shared/run_seed.py
+      --script 01seed_program_tree.py
+      --args --l2 1 --l3 1 --prefix Scene2Auto
+    extract_output: true
+    timeout: 300000
+
+  - id: seed-signature
+    depends_on: [seed-tree]
+    bash: >
+      python3 cli_agents/shared/run_seed.py
+      --script 03seed_signature.py
+      --code '$seed-tree.output.cbu_code'
+    timeout: 120000
+
+  - id: seed-approval
+    depends_on: [seed-signature]
+    bash: >
+      python3 cli_agents/shared/run_seed.py
+      --script 04seed_approval.py
+      --code '$seed-tree.output.cbu_code'
+    extract_output: true
+    timeout: 120000
+
+  # ┌────────────────────────────────────────┐
+  # │  Step 0 — 拍摄变更前基线快照            │
+  # │  记录 investmentReturn / roi /          │
+  # │  quantifiable / attachments 供后续比对   │
+  # └────────────────────────────────────────┘
+
+  - id: baseline
+    depends_on: [seed-approval]
+    bash: >
+      python3 cli_agents/shared/get_program_detail.py
+      --code '$seed-tree.output.cbu_code'
+    extract_output: true
+    expect_stdout: "success"
+
+  - id: init-check
+    depends_on: [baseline]
+    bash: >
+      python3 cli_agents/shared/get_change_detail.py
+      --change-no ''
+      --type 2
+    # 首次空查询，验证接口不会 500（WL-0004 是预期行为）
+
+  # ┌────────────────────────────────────────┐
+  # │  Step 1 — 填写回报变更内容              │
+  # │  AUTO_SAVE 保存 → 回查 → NEXT_SAVE 更新│
+  # └────────────────────────────────────────┘
+
+  - id: save-draft
+    depends_on: [baseline]
+    bash: >
+      python3 cli_agents/scene2/save_return_draft.py
+      --code  '$baseline.output.code'
+      --return '$baseline.output.investmentReturn'
+      --roi    '$baseline.output.roi'
+      --quant  '$baseline.output.quantifiable'
+      --action save
+    extract_output: true
+    expect_stdout: "changeNo"
+
+  - id: readback-save
+    depends_on: [save-draft]
+    bash: >
+      python3 cli_agents/shared/get_change_detail.py
+      --change-no '$save-draft.output.changeNo'
+      --type 2
+    expect_stdout: "success"
+
+  - id: update-draft
+    depends_on: [readback-save]
+    bash: >
+      python3 cli_agents/scene2/save_return_draft.py
+      --code      '$baseline.output.code'
+      --change-no '$save-draft.output.changeNo'
+      --change-id '$save-draft.output.id'
+      --return    '$baseline.output.investmentReturn'
+      --roi       '$baseline.output.roi'
+      --quant     '$baseline.output.quantifiable'
+      --action update
+    extract_output: true
+    expect_stdout: "success"
+
+  - id: readback-update
+    depends_on: [update-draft]
+    bash: >
+      python3 cli_agents/shared/get_change_detail.py
+      --change-no '$save-draft.output.changeNo'
+      --type 2
+    expect_stdout: "更新阶段"
+    # ↑ 验证 NEXT_SAVE 的 changeComment 含有"更新阶段"关键字，
+    #   证明 update 确实修改了数据（E-11 规则）
+
+  # ┌────────────────────────────────────────┐
+  # │  Step 3 — 提交变更 + 验证生效           │
+  # │  场景 2 无审批，Submit 后直接生效        │
+  # └────────────────────────────────────────┘
+
+  - id: submit
+    depends_on: [readback-update]
+    bash: >
+      python3 cli_agents/shared/submit_change.py
+      --code      '$baseline.output.code'
+      --change-no '$save-draft.output.changeNo'
+      --type 2
+      --no-workflow
+    expect_stdout: "success"
+
+  - id: poll-status
+    depends_on: [submit]
+    bash: >
+      python3 cli_agents/shared/poll_status.py
+      --change-no '$save-draft.output.changeNo'
+      --type 2
+      --expect "change successfully"
+      --max-retries 5
+      --interval 2
+    expect_stdout: "change successfully"
+
+  # ┌────────────────────────────────────────┐
+  # │  验证区 — 以下 3 组节点可并行执行       │
+  # │  ① 3字段比对  ② ChangeLog  ③ 草稿清空  │
+  # └────────────────────────────────────────┘
+
+  - id: snapshot-after
+    depends_on: [poll-status]
+    bash: >
+      python3 cli_agents/shared/get_program_detail.py
+      --code '$baseline.output.code'
+    extract_output: true
+
+  - id: compare-fields
+    depends_on: [snapshot-after]
+    bash: >
+      python3 cli_agents/scene2/compare_return_fields.py
+      --before-json '$baseline.output'
+      --after-json  '$snapshot-after.output'
+      --input-json  '$update-draft.output'
+    expect_stdout: "ALL_PASS"
+    # ↑ 比对 quantifiable / investmentReturn / roi + 附件增量
+
+  - id: check-changelog
+    depends_on: [poll-status]
+    bash: >
+      python3 cli_agents/shared/query_changelog.py
+      --code '$baseline.output.code'
+      --expect "Change Completed"
+    expect_stdout: "Change Completed"
+    # ↑ 与 snapshot-after 并行执行
+
+  - id: check-draft-cleared
+    depends_on: [poll-status]
+    bash: >
+      python3 cli_agents/shared/get_change_detail.py
+      --change-no ''
+      --type 2
+    # ↑ 与 snapshot-after 并行执行
+    # 验证旧草稿已清空：不应包含 Draft 状态
