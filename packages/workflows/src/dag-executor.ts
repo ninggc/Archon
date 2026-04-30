@@ -275,6 +275,151 @@ function shellQuote(value: string): string {
 }
 
 /**
+ * Evaluate expect_stdout assertions against actual stdout output.
+ * Supports both legacy string format (substring match) and new array format (structured assertions).
+ * Returns error message string if assertion failed, null if all pass.
+ */
+function evaluateExpectStdout(
+  expectStdout:
+    | string
+    | {
+        path: string;
+        equals?: unknown;
+        greater_than?: number | string;
+        less_than?: number | string;
+        contains?: string;
+        not_null?: boolean;
+      }[],
+  output: string,
+  nodeId: string,
+  nodeOutputs: Map<string, NodeOutput>
+): string | null {
+  // Legacy: simple substring match
+  if (typeof expectStdout === 'string') {
+    if (!output.includes(expectStdout)) {
+      return `Bash node '${nodeId}' stdout assertion failed: expected to contain '${expectStdout}' but got: ${output.slice(0, 200)}`;
+    }
+    return null;
+  }
+
+  // New: structured assertions array
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = JSON.parse(output);
+  } catch {
+    return `Bash node '${nodeId}' assertion failed: stdout is not valid JSON: ${output.slice(0, 200)}`;
+  }
+
+  for (const assertion of expectStdout) {
+    const actual = resolveJqPath(parsed, assertion.path);
+
+    if (assertion.not_null === true && (actual === null || actual === undefined)) {
+      return `Bash node '${nodeId}' assertion failed: ${assertion.path} is null/undefined`;
+    }
+
+    if (assertion.equals !== undefined) {
+      // null 和 undefined 视为等价（字段不存在 ≈ null）
+      const normalizedActual = actual === undefined ? null : actual;
+      const normalizedExpected = assertion.equals === undefined ? null : assertion.equals;
+      if (normalizedActual !== normalizedExpected) {
+        return `Bash node '${nodeId}' assertion failed: ${assertion.path} expected ${JSON.stringify(assertion.equals)} but got ${JSON.stringify(actual)}`;
+      }
+    }
+
+    if (assertion.greater_than !== undefined) {
+      const threshold = resolveThreshold(assertion.greater_than, nodeOutputs);
+      if (typeof actual !== 'number' || typeof threshold !== 'number' || actual <= threshold) {
+        return `Bash node '${nodeId}' assertion failed: ${assertion.path} (${actual}) not greater than ${threshold}`;
+      }
+    }
+
+    if (assertion.less_than !== undefined) {
+      const threshold = resolveThreshold(assertion.less_than, nodeOutputs);
+      if (typeof actual !== 'number' || typeof threshold !== 'number' || actual >= threshold) {
+        return `Bash node '${nodeId}' assertion failed: ${assertion.path} (${actual}) not less than ${threshold}`;
+      }
+    }
+
+    if (assertion.contains !== undefined) {
+      if (typeof actual !== 'string' || !actual.includes(assertion.contains)) {
+        return `Bash node '${nodeId}' assertion failed: ${assertion.path} does not contain '${assertion.contains}'`;
+      }
+    }
+  }
+
+  return null;
+}
+
+/** 简化的 jq 路径解析（支持 .field, .field.subfield, .arr[0], .arr | length） */
+function resolveJqPath(obj: unknown, path: string): unknown {
+  // 处理 "| length" 后缀
+  let applyLength = false;
+  let cleanPath = path.trim();
+  if (cleanPath.endsWith('| length')) {
+    applyLength = true;
+    cleanPath = cleanPath.replace(/\|\s*length\s*$/, '').trim();
+  }
+
+  // 按 . 分割取值（支持 field[index] 格式）
+  const parts = cleanPath.replace(/^\./, '').split('.').filter(Boolean);
+  let current: unknown = obj;
+  for (const part of parts) {
+    if (current === null || current === undefined) return undefined;
+    // 数组索引: field[0], field[1] 等
+    const arrMatch = /^([^[]+)\[(\d+)\]$/.exec(part);
+    if (arrMatch) {
+      const [, field, idxStr] = arrMatch;
+      if (typeof current === 'object') {
+        current = (current as Record<string, unknown>)[field];
+      } else {
+        return undefined;
+      }
+      if (Array.isArray(current)) {
+        current = current[parseInt(idxStr, 10)];
+      } else {
+        return undefined;
+      }
+    } else if (typeof current === 'object') {
+      current = (current as Record<string, unknown>)[part];
+    } else {
+      return undefined;
+    }
+  }
+
+  if (applyLength) {
+    if (Array.isArray(current)) return current.length;
+    if (typeof current === 'string') return current.length;
+    return 0;
+  }
+
+  return current;
+}
+
+/** 解析 threshold 值：数字直接返回，$nodeId.output.path 引用则查询 nodeOutputs（支持深层路径） */
+function resolveThreshold(
+  value: number | string,
+  nodeOutputs: Map<string, NodeOutput>
+): number | null {
+  if (typeof value === 'number') return value;
+  // $nodeId.output.field.subfield 或 $nodeId.output.arr | length
+  const match = /^\$([a-zA-Z_][a-zA-Z0-9_-]*)\.output\.(.+)$/.exec(value);
+  if (match) {
+    const [, refNodeId, pathExpr] = match;
+    const nodeOutput = nodeOutputs.get(refNodeId);
+    if (nodeOutput?.output) {
+      try {
+        const parsed = JSON.parse(nodeOutput.output);
+        const resolved = resolveJqPath(parsed, '.' + pathExpr);
+        if (typeof resolved === 'number') return resolved;
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+  return null;
+}
+
+/**
  * Substitute $node_id.output and $node_id.output.field references in a prompt.
  * Called AFTER the standard substituteWorkflowVariables pass.
  *
@@ -1339,6 +1484,83 @@ async function executeBashNode(
       );
     }
 
+    // --- Test assertion: expect_failure inverts success/failure semantics ---
+    if (node.expect_failure) {
+      // Command succeeded but was expected to fail → assertion failure
+      const assertMsg = `Bash node '${node.id}' was expected to fail (expect_failure: true) but exited successfully`;
+      getLog().error({ nodeId: node.id }, 'bash_node_expect_failure_violated');
+      await logNodeError(logDir, workflowRun.id, node.id, assertMsg);
+
+      deps.store
+        .createWorkflowEvent({
+          workflow_run_id: workflowRun.id,
+          event_type: 'node_failed',
+          step_name: node.id,
+          data: { error: assertMsg, type: 'bash', assertion: 'expect_failure' },
+        })
+        .catch((dbErr: Error) => {
+          getLog().error(
+            { err: dbErr, workflowRunId: workflowRun.id, eventType: 'node_failed' },
+            'workflow_event_persist_failed'
+          );
+        });
+
+      emitter.emit({
+        type: 'node_failed',
+        runId: workflowRun.id,
+        nodeId: node.id,
+        nodeName: node.id,
+        error: assertMsg,
+      });
+
+      return { state: 'failed', output, error: assertMsg };
+    }
+
+    // --- Test assertion: expect_stdout checks ---
+    if (node.expect_stdout !== undefined) {
+      const assertionError = evaluateExpectStdout(node.expect_stdout, output, node.id, nodeOutputs);
+      if (assertionError) {
+        getLog().error({ nodeId: node.id }, 'bash_node_expect_stdout_failed');
+        await logNodeError(logDir, workflowRun.id, node.id, assertionError);
+
+        deps.store
+          .createWorkflowEvent({
+            workflow_run_id: workflowRun.id,
+            event_type: 'node_failed',
+            step_name: node.id,
+            data: { error: assertionError, type: 'bash', assertion: 'expect_stdout' },
+          })
+          .catch((dbErr: Error) => {
+            getLog().error(
+              { err: dbErr, workflowRunId: workflowRun.id, eventType: 'node_failed' },
+              'workflow_event_persist_failed'
+            );
+          });
+
+        emitter.emit({
+          type: 'node_failed',
+          runId: workflowRun.id,
+          nodeId: node.id,
+          nodeName: node.id,
+          error: assertionError,
+        });
+
+        return { state: 'failed', output, error: assertionError };
+      }
+    }
+
+    // --- extract_output: parse stdout as JSON for structured $nodeId.output.field refs ---
+    let finalOutput = output;
+    if (node.extract_output && output.trim().startsWith('{')) {
+      try {
+        // Validate it's valid JSON; store the raw string (substituteNodeOutputRefs parses on access)
+        JSON.parse(output);
+        finalOutput = output;
+      } catch {
+        getLog().warn({ nodeId: node.id }, 'bash_node_extract_output_json_parse_failed');
+      }
+    }
+
     const duration = Date.now() - nodeStartTime;
     getLog().info({ nodeId: node.id, durationMs: duration }, 'dag_node_completed');
     await logNodeComplete(logDir, workflowRun.id, node.id, '<bash>', { durationMs: duration });
@@ -1348,7 +1570,7 @@ async function executeBashNode(
         workflow_run_id: workflowRun.id,
         event_type: 'node_completed',
         step_name: node.id,
-        data: { duration_ms: duration, type: 'bash', node_output: output },
+        data: { duration_ms: duration, type: 'bash', node_output: finalOutput },
       })
       .catch((err: Error) => {
         getLog().error(
@@ -1365,10 +1587,96 @@ async function executeBashNode(
       duration,
     });
 
-    return { state: 'completed', output };
+    return { state: 'completed', output: finalOutput };
   } catch (error) {
-    const err = error as Error & { killed?: boolean; code?: number | string };
+    const err = error as Error & {
+      killed?: boolean;
+      code?: number | string;
+      stdout?: string;
+      stderr?: string;
+    };
     const isTimeout = err.killed === true || (err.message ?? '').includes('timed out');
+
+    // --- expect_failure: command failure is the expected outcome ---
+    if (node.expect_failure && !isTimeout) {
+      const failedOutput = (err.stdout ?? '').replace(/\n$/, '');
+      const duration = Date.now() - nodeStartTime;
+
+      // If expect_stdout is also set, validate against the failed output
+      if (node.expect_stdout !== undefined) {
+        const assertionError = evaluateExpectStdout(
+          node.expect_stdout,
+          failedOutput,
+          node.id,
+          nodeOutputs
+        );
+        if (assertionError) {
+          const assertMsg = `Bash node '${node.id}' failed as expected, but stdout assertion failed: ${assertionError}`;
+          getLog().error({ nodeId: node.id }, 'bash_node_expect_stdout_on_failure');
+          await logNodeError(logDir, workflowRun.id, node.id, assertMsg);
+
+          deps.store
+            .createWorkflowEvent({
+              workflow_run_id: workflowRun.id,
+              event_type: 'node_failed',
+              step_name: node.id,
+              data: { error: assertMsg, type: 'bash', assertion: 'expect_stdout' },
+            })
+            .catch((dbErr: Error) => {
+              getLog().error(
+                { err: dbErr, workflowRunId: workflowRun.id, eventType: 'node_failed' },
+                'workflow_event_persist_failed'
+              );
+            });
+
+          emitter.emit({
+            type: 'node_failed',
+            runId: workflowRun.id,
+            nodeId: node.id,
+            nodeName: node.id,
+            error: assertMsg,
+          });
+
+          return { state: 'failed', output: failedOutput, error: assertMsg };
+        }
+      }
+
+      getLog().info(
+        { nodeId: node.id, durationMs: duration },
+        'dag_node_completed_expected_failure'
+      );
+      await logNodeComplete(logDir, workflowRun.id, node.id, '<bash>', { durationMs: duration });
+
+      deps.store
+        .createWorkflowEvent({
+          workflow_run_id: workflowRun.id,
+          event_type: 'node_completed',
+          step_name: node.id,
+          data: {
+            duration_ms: duration,
+            type: 'bash',
+            node_output: failedOutput,
+            expected_failure: true,
+          },
+        })
+        .catch((dbErr: Error) => {
+          getLog().error(
+            { err: dbErr, workflowRunId: workflowRun.id, eventType: 'node_completed' },
+            'workflow_event_persist_failed'
+          );
+        });
+
+      emitter.emit({
+        type: 'node_completed',
+        runId: workflowRun.id,
+        nodeId: node.id,
+        nodeName: node.id,
+        duration,
+      });
+
+      return { state: 'completed', output: failedOutput };
+    }
+
     let errorMsg: string;
     if (isTimeout) {
       errorMsg = `Bash node '${node.id}' timed out after ${String(timeout)}ms`;

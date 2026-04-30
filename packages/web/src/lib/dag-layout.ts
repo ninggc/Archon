@@ -52,17 +52,17 @@ export function resolveNodeDisplay(dn: DagNode): {
 } {
   if ('bash' in dn && dn.bash) {
     return {
-      label: 'Shell',
+      label: dn.name ?? 'Shell',
       nodeType: 'bash',
       bashScript: dn.bash,
       bashTimeout: dn.timeout,
     };
   }
   if ('command' in dn && dn.command) {
-    return { label: dn.command, nodeType: 'command' };
+    return { label: dn.name ?? dn.command, nodeType: 'command' };
   }
   return {
-    label: 'Prompt',
+    label: dn.name ?? 'Prompt',
     nodeType: 'prompt',
     promptText: dn.prompt,
   };

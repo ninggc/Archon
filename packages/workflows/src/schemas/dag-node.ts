@@ -17,6 +17,37 @@ import { workflowNodeHooksSchema } from './hooks';
 import { isValidCommandName } from '../command-validation';
 
 // ---------------------------------------------------------------------------
+// Assertion schema for structured expect_stdout
+// ---------------------------------------------------------------------------
+
+/** 单条断言规则：对 JSON stdout 进行结构化校验 */
+export const stdoutAssertionSchema = z.object({
+  /** jq-style 路径表达式（如 ".success", ".attachments | length"） */
+  path: z.string(),
+  /** 精确相等判断 */
+  equals: z.union([z.string(), z.number(), z.boolean(), z.null()]).optional(),
+  /** 大于判断（数值或 $nodeId.output.field 引用） */
+  greater_than: z.union([z.number(), z.string()]).optional(),
+  /** 小于判断 */
+  less_than: z.union([z.number(), z.string()]).optional(),
+  /** 包含子串判断 */
+  contains: z.string().optional(),
+  /** 不为 null/undefined */
+  not_null: z.boolean().optional(),
+});
+
+export type StdoutAssertion = z.infer<typeof stdoutAssertionSchema>;
+
+/**
+ * expect_stdout 支持两种格式：
+ * - string: 简单子串匹配（旧格式，向后兼容）
+ * - array: 结构化断言规则数组（新格式）
+ */
+export const expectStdoutSchema = z.union([z.string(), z.array(stdoutAssertionSchema)]);
+
+export type ExpectStdout = z.infer<typeof expectStdoutSchema>;
+
+// ---------------------------------------------------------------------------
 // TriggerRule
 // ---------------------------------------------------------------------------
 
@@ -131,6 +162,10 @@ const AGENT_ID_REGEX = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 
 export const dagNodeBaseSchema = z.object({
   id: z.string(),
+  /** Human-readable display name shown in the UI (e.g. Chinese label) */
+  name: z.string().optional(),
+  /** Brief description of what this node does */
+  description: z.string().optional(),
   depends_on: z.array(z.string()).optional(),
   when: z.string().optional(),
   trigger_rule: triggerRuleSchema.optional(),
@@ -205,6 +240,13 @@ export type PromptNode = z.infer<typeof promptNodeSchema> & {
 export const bashNodeSchema = dagNodeBaseSchema.extend({
   bash: z.string(),
   timeout: z.number().optional(),
+  // Test assertion fields — enables API black-box testing via CLI scripts
+  /** 断言 stdout：字符串=子串匹配，数组=结构化规则（jq path + equals/greater_than 等） */
+  expect_stdout: expectStdoutSchema.optional(),
+  /** If true, the node is expected to fail (exit≠0). A successful exit is treated as failure. */
+  expect_failure: z.boolean().optional(),
+  /** If true, JSON.parse(stdout) result is stored as structured output for $nodeId.output.field refs */
+  extract_output: z.boolean().optional(),
 });
 
 /** DAG node that runs a shell script without AI */
@@ -393,6 +435,10 @@ export const dagNodeSchema = dagNodeBaseSchema
     deps: z.array(z.string().min(1, 'each dep must be a non-empty string')).optional(),
     // Bash/Script shared
     timeout: z.number().optional(),
+    // Test assertion fields (bash-only)
+    expect_stdout: expectStdoutSchema.optional(),
+    expect_failure: z.boolean().optional(),
+    extract_output: z.boolean().optional(),
   })
   .superRefine((data, ctx) => {
     const id = data.id.trim();
@@ -486,6 +532,31 @@ export const dagNodeSchema = dagNodeBaseSchema
       }
     }
 
+    // Test assertion fields are bash-only
+    if (!hasBash) {
+      if (data.expect_stdout !== undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "'expect_stdout' is only valid on bash nodes",
+          path: ['expect_stdout'],
+        });
+      }
+      if (data.expect_failure !== undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "'expect_failure' is only valid on bash nodes",
+          path: ['expect_failure'],
+        });
+      }
+      if (data.extract_output !== undefined) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: "'extract_output' is only valid on bash nodes",
+          path: ['extract_output'],
+        });
+      }
+    }
+
     // Script node validations
     if (hasScript) {
       if (data.runtime === undefined) {
@@ -531,6 +602,8 @@ export const dagNodeSchema = dagNodeBaseSchema
     // Common base fields (sparse — only include defined values)
     const base = {
       id,
+      ...(data.name !== undefined ? { name: data.name } : {}),
+      ...(data.description !== undefined ? { description: data.description } : {}),
       ...(data.depends_on !== undefined && data.depends_on.length > 0
         ? { depends_on: data.depends_on }
         : {}),
@@ -577,6 +650,9 @@ export const dagNodeSchema = dagNodeBaseSchema
         ...shared,
         bash: data.bash.trim(),
         ...(data.timeout !== undefined ? { timeout: data.timeout } : {}),
+        ...(data.expect_stdout !== undefined ? { expect_stdout: data.expect_stdout } : {}),
+        ...(data.expect_failure !== undefined ? { expect_failure: data.expect_failure } : {}),
+        ...(data.extract_output !== undefined ? { extract_output: data.extract_output } : {}),
       } as BashNode;
     }
     if (data.script !== undefined && data.script.trim().length > 0) {

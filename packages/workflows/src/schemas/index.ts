@@ -119,3 +119,12 @@ export type {
 
 // DagWorkflow — alias kept for backward compatibility
 export type { WorkflowDefinition as DagWorkflow } from './workflow';
+
+// Test report schemas for bash node assertions
+export {
+  testAssertionResultSchema,
+  testNodeResultSchema,
+  testReportSchema,
+  buildTestSummary,
+} from './test-report';
+export type { TestAssertionResult, TestNodeResult, TestReport } from './test-report';

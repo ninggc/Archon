@@ -2028,6 +2028,10 @@ export interface components {
     };
     DagNode: {
       id: string;
+      /** Human-readable display name shown in the UI */
+      name?: string;
+      /** Brief description of what this node does */
+      description?: string;
       depends_on?: string[];
       when?: string;
       /** @enum {string} */
